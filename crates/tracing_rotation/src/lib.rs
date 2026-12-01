@@ -1,153 +1,151 @@
+//! # tracing-rotation
+//!
+//! A [`tracing_subscriber::Layer`] that writes to rotating log files, with
+//! runtime-adjustable log level and log-file path.
+//!
+//! ## Global API (drop-in replacement for the original interface)
+//!
+//! ```rust,no_run
+//! use tracing_rotation::global;
+//!
+//! global::init("/var/log/myapp", "app.log", 5).expect("logger init failed");
+//!
+//! global::change_level("debug").unwrap();
+//! global::change_log_path("/tmp/myapp", "app.log").unwrap();
+//! ```
+
 pub mod error;
+pub mod global;
+pub(crate) mod rotate;
 
 use std::{
-    fs::{self, DirEntry, File},
-    path::Path,
-    str::FromStr as _,
-    time::SystemTime,
-};
-
-use chrono::Local;
-use once_cell::sync::OnceCell;
-use tracing_subscriber::{
-    Registry,
-    filter::LevelFilter,
     fmt,
-    prelude::*,
-    reload::{self, Handle},
+    fs::File,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
 };
 
-use crate::error::{Error, Result};
+use parking_lot::Mutex;
+use tracing::metadata::LevelFilter;
+use tracing_subscriber::{fmt as fmt_layer, reload};
 
-/// Global variable to allow dynamic level changes in logger.
-static RELOAD_HANDLE: OnceCell<Handle<LevelFilter, Registry>> = OnceCell::new();
+use crate::{
+    error::{Error, Result},
+    rotate::rotate_files,
+};
 
-/// Initializes rotation logger.
-///
-/// # Errors
-/// Double init
-pub fn init<D>(log_dir: D, log_name: &str) -> Result<(), Error>
-where
-    D: AsRef<Path>,
-{
-    let log_dir = log_dir.as_ref();
+/// NOTE: For some reason, the last data written using [`io::BufWriter`] isn't flushed properly.
+#[derive(Clone)]
+pub(crate) struct SwappableWriter(Arc<Mutex<File>>);
 
-    // Unable `pretty()` & `with_ansi(false)` combination in `#[tracing::instrument]`
-    // ref: https://github.com/tokio-rs/tracing/issues/1310
-    let fmt_layer = fmt::layer()
-        .compact()
-        .with_ansi(false)
-        .with_file(true)
-        .with_line_number(true)
-        .with_target(false)
-        .with_writer(create_rotate_log(log_dir, log_name, 4)?);
+impl SwappableWriter {
+    fn new(file: File) -> Self {
+        Self(Arc::new(Mutex::new(file)))
+    }
 
-    let (filter, reload_handle) = reload::Layer::new(LevelFilter::TRACE);
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt_layer)
-        .init();
-
-    RELOAD_HANDLE
-        .set(reload_handle)
-        .map_err(|_e| Error::FailedInitLog)
-}
-
-/// Change log level
-///
-/// # Errors
-/// If logger uninitialized.
-///
-/// # Note
-/// - If unknown log level. fallback to `error`.
-/// - log_level: "trace" | "debug" | "info" | "warn" | "error" otherwise "error".
-pub fn change_level(log_level: &str) -> Result<()> {
-    let new_filter = LevelFilter::from_str(log_level).unwrap_or_else(|_e| {
-        tracing::warn!("Unknown log level: {log_level}. Fallback to `error`");
-        LevelFilter::ERROR
-    });
-    match RELOAD_HANDLE.get() {
-        Some(log) => Ok(log.modify(|filter| *filter = new_filter)?),
-        None => Err(Error::UninitLog),
+    pub(crate) fn swap(&self, file: File) -> Result<()> {
+        let mut guard = self.0.lock();
+        guard.flush().ok();
+        *guard = file;
+        drop(guard);
+        Ok(())
     }
 }
 
-/// Rotation Logger File Creator.
-/// - When the maximum count is reached, delete the descending ones first and create a new log file.
-///
-/// # Why did you make this?
-/// Because `tracing_appender` must be executed in the **root function** to work.
-/// In this case where the log location is obtained with tauri, the logger cannot be initialized with the root function.
-fn create_rotate_log(
-    log_dir: impl AsRef<Path>,
-    log_name: &str,
-    max_log_count: usize,
-) -> Result<File> {
-    fs::create_dir_all(&log_dir)?;
+impl io::Write for SwappableWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().write(buf)
+    }
 
-    let mut log_files = fs::read_dir(&log_dir)?
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(log_name))
-        })
-        .collect::<Vec<_>>();
-
-    let log_file = log_dir.as_ref().join(log_name);
-    if log_files.len() >= max_log_count {
-        // modify sort
-        log_files.sort_by(|a, b| {
-            fn get_modify_time(dir: &DirEntry) -> Result<SystemTime, bool> {
-                dir.metadata()
-                    .as_ref()
-                    .map_or(Err(false), |meta| meta.modified().map_err(|_| false))
-            }
-            get_modify_time(a).cmp(&get_modify_time(b))
-        });
-        if let Some(oldest_file) = log_files.first() {
-            fs::remove_file(oldest_file.path())?;
-        }
-    };
-
-    let old_file = log_dir.as_ref().join(format!(
-        "{log_name}_{}.log",
-        Local::now().format("%F_%H-%M-%S")
-    ));
-    if log_file.exists() {
-        fs::rename(&log_file, old_file)?;
-    };
-
-    Ok(File::create(log_file)?)
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.lock().flush()
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use pretty_assertions::assert_eq;
+impl<'a> fmt_layer::MakeWriter<'a> for SwappableWriter {
+    type Writer = Self;
 
-    use super::*;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
 
-    #[test]
-    fn should_rotate_log() -> Result<()> {
-        let log_dir = temp_dir::TempDir::new()?;
-        let log_dir = log_dir.path();
-        for _ in 0..5 {
-            create_rotate_log(log_dir, "log.log", 3)?;
-            std::thread::sleep(std::time::Duration::from_secs(1));
+trait LevelReloader: Send + Sync + 'static {
+    fn reload(&self, filter: LevelFilter) -> Result<()>;
+}
+
+struct HandleReloader<S>(reload::Handle<LevelFilter, S>);
+
+impl<S: 'static + Send + Sync> LevelReloader for HandleReloader<S> {
+    fn reload(&self, filter: LevelFilter) -> Result<()> {
+        self.0
+            .modify(|f| *f = filter)
+            .map_err(|e| Error::Reload { source: e })
+    }
+}
+
+/// Runtime control surface for a [`RotationLayer`].
+///
+/// Cheap to clone; every clone shares the same internal state.
+#[derive(Clone)]
+pub(crate) struct RotationHandle {
+    reloader: Arc<dyn LevelReloader>,
+    writer: SwappableWriter,
+    max_files: usize,
+}
+
+impl RotationHandle {
+    /// Change the minimum log level at runtime.
+    ///
+    /// # Errors
+    /// [`Error::NotInit`] if the handle was not properly initialized via
+    /// [`global::init`] or [`Builder::build`].
+    pub(crate) fn set_level(&self, level: &str) -> Result<()> {
+        let new = LevelFilter::from_str(level).unwrap_or_else(|_| {
+            tracing::warn!("Unknown log level `{level}`, falling back to ERROR");
+            LevelFilter::ERROR
+        });
+        self.reloader.reload(new)
+    }
+
+    /// Redirect log output to a freshly rotated file inside `log_dir`.
+    ///
+    ///# Errors
+    /// - [`Error::NotInit`] if the handle was not properly initialized via
+    ///   [`global::init`] or [`Builder::build`].
+    /// - Any I/O error encountered during rotation or file creation
+    pub(crate) fn set_path(&self, log_dir: impl AsRef<Path>, log_stem: &str) -> Result<()> {
+        let file = rotate_files(log_dir, log_stem, self.max_files)?;
+        self.writer.swap(file)
+    }
+}
+
+impl fmt::Debug for RotationHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RotationHandle")
+            .field("max_files", &self.max_files)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builder for [`RotationLayer`].
+#[derive(Debug)]
+pub(crate) struct RotationBuilder {
+    pub log_dir: PathBuf,
+    pub log_file: String,
+    pub max_files: usize,
+    pub initial_level: LevelFilter,
+}
+
+impl Default for RotationBuilder {
+    fn default() -> Self {
+        Self {
+            log_dir: PathBuf::from("."),
+            log_file: "app.log".into(),
+            max_files: 4,
+            initial_level: LevelFilter::TRACE,
         }
-
-        fn get_files_in_dir(dir_path: impl AsRef<Path>) -> Result<Vec<DirEntry>> {
-            let dir = fs::read_dir(dir_path)?;
-            let files = dir
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| entry.file_type().is_ok_and(|ft| !ft.is_dir()))
-                .collect::<Vec<DirEntry>>();
-            Ok(files)
-        }
-
-        let files = get_files_in_dir(log_dir)?;
-        assert_eq!(files.len(), 3);
-        Ok(())
     }
 }

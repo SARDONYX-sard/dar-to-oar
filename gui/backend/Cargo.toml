@@ -19,11 +19,11 @@ tauri-build = { version = "2.7.1", features = [] }
 [dependencies]
 serde = { workspace = true, features = ["derive"] } # Implement (De)Serializer
 snafu = { workspace = true } # Implement error types
-tauri = { version = "2.12.1", features = ["devtools", "native-tls"] } # For GUI
-tauri-plugin-dialog = "2.8.1" # https://github.com/tauri-apps/plugins-workspace
-tauri-plugin-fs = "2.6.0"
-tauri-plugin-opener = "2.7.0"
-tauri-plugin-window-state = "2.5.0"
+tauri = { version = "2.13.0", features = ["devtools", "native-tls"] } # For GUI
+tauri-plugin-dialog = "2.9.0" # https://github.com/tauri-apps/plugins-workspace
+tauri-plugin-fs = "2.8.0"
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-window-state = "2.5.1"
 tracing = { workspace = true }
 
 # workspace members

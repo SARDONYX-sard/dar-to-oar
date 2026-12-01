@@ -11,7 +11,6 @@
   },
   "editor.formatOnSave": true,
   "editor.formatOnSaveMode": "file",
-  "evenBetterToml.formatter.alignComments": true,
   "files.exclude": {
     ".swc": true,
     "**/.tanstack": true,
@@ -24,5 +23,6 @@
   },
   "oxc.disableNestedConfig": true,
   "oxc.fmt.disableNestedConfig": true,
-  "rust-analyzer.check.command": "clippy"
+  "rust-analyzer.check.command": "clippy",
+  "toml.formatter.alignEntries": true
 }

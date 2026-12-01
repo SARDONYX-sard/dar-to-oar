@@ -13,7 +13,7 @@ rust-version.workspace = true
 
 
 [dependencies]
-rayon = { version = "1.11.0" }
+rayon = { version = "1.12.0" }
 serde = { workspace = true } # Implement (De)Serializer
 snafu = { workspace = true } # define errors type
 tracing = { workspace = true, optional = true } # Logger

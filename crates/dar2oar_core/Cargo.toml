@@ -26,7 +26,7 @@ serde = { workspace = true } # Implement (De)Serializer
 serde_json = { workspace = true } # Json converter
 snafu = { workspace = true } # define errors type
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "rt-multi-thread"] } # Async Executor
-tokio-stream = "0.1.17" # Async next() method
+tokio-stream = "0.1.19" # Async next() method
 tracing = { workspace = true, optional = true } # Logger
 
 # workspace members
